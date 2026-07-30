@@ -24,6 +24,7 @@ const COL2 = {
   avvioAnalisi: "Avvio Analisi IT",
   programmaCalcolato: "Programma Calcolato",
   statoApprovazioneCalcolato: "Stato approvazione Calcolato",
+  titolo: "Titolo progetto",
 } as const;
 
 const FONT = "Arial";
@@ -138,17 +139,23 @@ const OVERVIEW_DOMINIO_ORDER = ["IT4BU", "IT4IT", "IT4REG"] as const;
 const OVERVIEW_EXEC_STATUS_ORDER = ["Da avviare", "Analysis", "Development", "Test/UAT"] as const;
 const OVERVIEW_EXCLUDED_STATUS = new Set(["Live", "Sospeso"]);
 
-interface OverviewGroup {
+// Struttura "grezza" (con l'elenco titoli, non solo il conteggio): fonte comune sia
+// per le card riassuntive di slide 5 sia per il dettaglio di slide 6/7/8.
+interface OverviewBucket {
   label: string;
-  rows: { label: string; count: number }[];
+  titles: string[];
 }
-interface OverviewCard {
-  cardLabel: string;
-  total: number;
-  groups: OverviewGroup[];
+interface OverviewGroupDetail {
+  label: string;
+  buckets: OverviewBucket[];
+}
+interface OverviewData {
+  progettiGroups: OverviewGroupDetail[];
+  strategiciGroups: OverviewGroupDetail[];
+  esecuzioneBuckets: OverviewBucket[];
 }
 
-async function getOverviewCards(): Promise<{ progetti: OverviewCard; strategici: OverviewCard; esecuzione: OverviewCard }> {
+async function getOverviewData(): Promise<OverviewData> {
   const [rows1, rows2WithKey, sheet1ByKey] = await Promise.all([getSheet1Rows(), getSheet2RowsWithKey(), getSheet1ByKey()]);
 
   // Un progetto puo' comparire ancora come "Deroga"/ecc. sul foglio 1.2 (dato non
@@ -162,40 +169,64 @@ async function getOverviewCards(): Promise<{ progetti: OverviewCard; strategici:
     })
     .map(({ data }) => data);
 
-  const buildApprovalCard = (programmaValue: string, cardLabel: string): OverviewCard => {
+  // Le 3 fasi (e i 4 stati esecuzione, sotto) sono sempre presenti nell'array, anche
+  // quando vuote: slide 6/7/8 assegnano una colonna FISSA per indice a ciascuna fase/
+  // stato (vedi renderApprovalDetailSlide/renderExecutionDetailSlide), quindi filtrare
+  // qui le voci vuote farebbe scivolare le fasi successive nella colonna sbagliata.
+  // Chi vuole nascondere le voci vuote (slide 5) lo fa a valle, in toApprovalCard/
+  // toExecutionCard.
+  const buildApprovalGroups = (programmaValue: string): OverviewGroupDetail[] => {
     const filtered = rows2.filter((r) => (r[COL2.programmaCalcolato] ?? "") === programmaValue);
-    const groups: OverviewGroup[] = OVERVIEW_APPROVAL_STATES.map((state) => {
-      const byDominio = new Map<string, number>();
+    return OVERVIEW_APPROVAL_STATES.map((state) => {
+      const byDominio = new Map<string, string[]>();
       for (const r of filtered) {
         if (r[COL2.statoApprovazioneCalcolato] !== state) continue;
         const dominio = r[COL2.dominio] ?? "";
         if (!dominio) continue;
-        byDominio.set(dominio, (byDominio.get(dominio) ?? 0) + 1);
+        if (!byDominio.has(dominio)) byDominio.set(dominio, []);
+        byDominio.get(dominio)!.push(r[COL2.titolo] ?? "");
       }
-      const rows = OVERVIEW_DOMINIO_ORDER.filter((d) => (byDominio.get(d) ?? 0) > 0).map((d) => ({ label: d, count: byDominio.get(d)! }));
-      return { label: state, rows };
-    }).filter((g) => g.rows.length > 0);
-    const total = groups.reduce((sum, g) => sum + g.rows.reduce((s, r) => s + r.count, 0), 0);
-    return { cardLabel, total, groups };
+      const buckets = OVERVIEW_DOMINIO_ORDER.filter((d) => byDominio.has(d)).map((d) => ({ label: d, titles: byDominio.get(d)! }));
+      return { label: state, buckets };
+    });
   };
 
-  const esecuzione: OverviewCard = (() => {
-    const counts = new Map<string, number>();
+  const esecuzioneBuckets: OverviewBucket[] = (() => {
+    const byStatus = new Map<string, string[]>();
     for (const r of rows1) {
       const status = r[COL.statusPj] ?? "";
       if (!status || OVERVIEW_EXCLUDED_STATUS.has(status)) continue;
-      counts.set(status, (counts.get(status) ?? 0) + 1);
+      if (!byStatus.has(status)) byStatus.set(status, []);
+      byStatus.get(status)!.push(r[COL.titolo] ?? "");
     }
-    const rows = OVERVIEW_EXEC_STATUS_ORDER.filter((s) => (counts.get(s) ?? 0) > 0).map((s) => ({ label: s, count: counts.get(s)! }));
-    const total = rows.reduce((sum, r) => sum + r.count, 0);
-    return { cardLabel: "PROGETTI IN ESECUZIONE", total, groups: rows.length ? [{ label: "Stato progetti", rows }] : [] };
+    return OVERVIEW_EXEC_STATUS_ORDER.map((s) => ({ label: s, titles: byStatus.get(s) ?? [] }));
   })();
 
   return {
-    progetti: buildApprovalCard("Progetti", "PROGETTI"),
-    strategici: buildApprovalCard("Programma strategico", "PROGETTI STRATEGICI"),
-    esecuzione,
+    progettiGroups: buildApprovalGroups("Progetti"),
+    strategiciGroups: buildApprovalGroups("Programma strategico"),
+    esecuzioneBuckets,
   };
+}
+
+interface OverviewCard {
+  cardLabel: string;
+  total: number;
+  groups: { label: string; rows: { label: string; count: number }[] }[];
+}
+
+function toApprovalCard(groups: OverviewGroupDetail[], cardLabel: string): OverviewCard {
+  const outGroups = groups
+    .map((g) => ({ label: g.label, rows: g.buckets.map((b) => ({ label: b.label, count: b.titles.length })).filter((r) => r.count > 0) }))
+    .filter((g) => g.rows.length > 0);
+  const total = outGroups.reduce((sum, g) => sum + g.rows.reduce((s, r) => s + r.count, 0), 0);
+  return { cardLabel, total, groups: outGroups };
+}
+
+function toExecutionCard(buckets: OverviewBucket[]): OverviewCard {
+  const rows = buckets.map((b) => ({ label: b.label, count: b.titles.length })).filter((r) => r.count > 0);
+  const total = rows.reduce((sum, r) => sum + r.count, 0);
+  return { cardLabel: "PROGETTI IN ESECUZIONE", total, groups: rows.length ? [{ label: "Stato progetti", rows }] : [] };
 }
 
 // Geometria misurata sulla slide 5 originale del template (le 3 card condividono
@@ -271,6 +302,226 @@ function renderOverviewSlide(
   renderOverviewCard(pSlide, OVERVIEW_CARD_X_OFFSETS[0], cards.progetti);
   renderOverviewCard(pSlide, OVERVIEW_CARD_X_OFFSETS[1], cards.strategici);
   renderOverviewCard(pSlide, OVERVIEW_CARD_X_OFFSETS[2], cards.esecuzione);
+}
+
+// ---------------------------------------------------------------------------
+// Slide 6/7 — dettaglio progetti per stato di approvazione (Progetti / Strategici)
+// ---------------------------------------------------------------------------
+// Stesso schema a 3 colonne del template (una colonna per stato, ordine fisso
+// OVERVIEW_APPROVAL_STATES), riusando gli stessi OVERVIEW_CARD_X_OFFSETS di
+// slide 5. A differenza dell'originale (badge posizionato subito dopo il testo
+// dell'etichetta, larghezza hardcoded per stato) il badge conteggio qui e'
+// ancorato al bordo destro della colonna: piu' robusto, non richiede conoscere
+// in anticipo la larghezza del testo di ogni stato.
+
+const OVERVIEW_DETAIL_COL_W = 5511775;
+const OVERVIEW_DETAIL_SUBTITLE_Y = 1900238;
+const OVERVIEW_DETAIL_SUBTITLE_H = 338138;
+const OVERVIEW_DETAIL_HEADER_Y = 2574131;
+const OVERVIEW_DETAIL_HEADER_H = 300038;
+// Diametro allargato rispetto all'originale (323850, tarato solo su cifre singole):
+// con conteggi a 2 cifre il testo andava a capo dentro il cerchio. Y ricalcolata per
+// mantenere lo stesso centro verticale del badge originale.
+const OVERVIEW_DETAIL_BADGE_D = 400050;
+const OVERVIEW_DETAIL_BADGE_Y = 2505050;
+const OVERVIEW_DETAIL_FIRST_BOX_Y = 3019425;
+const OVERVIEW_DETAIL_BOX_GAP = 95250; // tra un box-dominio e il successivo nella stessa colonna
+const OVERVIEW_DETAIL_BOX_INSET = 152400; // padding orizzontale interno al box
+const OVERVIEW_DETAIL_BOX_LABEL_Y_OFFSET = 114300;
+const OVERVIEW_DETAIL_BOX_LABEL_H = 252413;
+const OVERVIEW_DETAIL_BOX_BULLETS_Y_OFFSET = 385763;
+const OVERVIEW_DETAIL_BOX_BOTTOM_PAD = 76200;
+const OVERVIEW_DETAIL_BOX_RADIUS_IN = emuToIn(60000); // arrotondamento sottile, uniforme (l'originale variava leggermente per box)
+// Stima empirica per il font/larghezza dei bullet (17pt Arial in ~5.86in di colonna,
+// interlinea 119259%) calibrata sul template — approssimata, come altrove nel file.
+const OVERVIEW_DETAIL_BULLET_CHARS_PER_LINE = 46;
+const OVERVIEW_DETAIL_BULLET_LINE_H = 257482;
+const OVERVIEW_DETAIL_BULLET_FONT_SIZE = 17;
+const OVERVIEW_DETAIL_BULLET_LINE_SPACING = 20.27;
+// Come per slide 8: una colonna puo' avere piu' progetti di quanti ne mostrasse
+// l'esempio statico del template — se il contenuto normale eccede lo spazio
+// disponibile, l'intera colonna si rimpicciolisce in proporzione (vedi
+// computeExecColumnScale per lo stesso principio applicato a slide 8).
+const OVERVIEW_DETAIL_MIN_SCALE = 0.6;
+const OVERVIEW_DETAIL_BUDGET_BOTTOM = 9600000;
+
+function estimateBulletLines(text: string): number {
+  return Math.max(1, Math.ceil(("• " + text).length / OVERVIEW_DETAIL_BULLET_CHARS_PER_LINE));
+}
+
+function computeApprovalColumnScale(buckets: OverviewBucket[]): number {
+  if (buckets.length === 0) return 1;
+  const boxHeight = (bucket: OverviewBucket) => {
+    const lines = bucket.titles.reduce((sum, t) => sum + estimateBulletLines(t), 0);
+    return OVERVIEW_DETAIL_BOX_BULLETS_Y_OFFSET + lines * OVERVIEW_DETAIL_BULLET_LINE_H + OVERVIEW_DETAIL_BOX_BOTTOM_PAD;
+  };
+  const naturalHeight = buckets.reduce((sum, b) => sum + boxHeight(b), 0) + (buckets.length - 1) * OVERVIEW_DETAIL_BOX_GAP;
+  const budget = OVERVIEW_DETAIL_BUDGET_BOTTOM - OVERVIEW_DETAIL_FIRST_BOX_Y;
+  if (naturalHeight <= budget) return 1;
+  return Math.max(OVERVIEW_DETAIL_MIN_SCALE, budget / naturalHeight);
+}
+
+function renderApprovalDetailColumn(pSlide: IPptxGenJSSlide, colX: number, group: OverviewGroupDetail) {
+  const count = group.buckets.reduce((sum, b) => sum + b.titles.length, 0);
+  const badgeX = colX + OVERVIEW_DETAIL_COL_W - OVERVIEW_DETAIL_BADGE_D;
+
+  pSlide.addText(group.label, {
+    x: emuToIn(colX), y: emuToIn(OVERVIEW_DETAIL_HEADER_Y), w: emuToIn(badgeX - colX - 38100), h: emuToIn(OVERVIEW_DETAIL_HEADER_H),
+    fontFace: FONT, fontSize: 18, bold: true, color: "2E3033", valign: "top",
+  } as never);
+  pSlide.addShape("ellipse" as never, {
+    x: emuToIn(badgeX), y: emuToIn(OVERVIEW_DETAIL_BADGE_Y), w: emuToIn(OVERVIEW_DETAIL_BADGE_D), h: emuToIn(OVERVIEW_DETAIL_BADGE_D),
+    fill: { color: "E6EBF0" }, line: { type: "none" },
+  } as never);
+  pSlide.addText(String(count), {
+    x: emuToIn(badgeX), y: emuToIn(OVERVIEW_DETAIL_BADGE_Y), w: emuToIn(OVERVIEW_DETAIL_BADGE_D), h: emuToIn(OVERVIEW_DETAIL_BADGE_D),
+    fontFace: FONT, fontSize: 15, bold: true, color: "4F4F4F", align: "center", valign: "middle", wrap: false,
+  } as never);
+
+  const scale = computeApprovalColumnScale(group.buckets);
+  let y = OVERVIEW_DETAIL_FIRST_BOX_Y;
+  for (const bucket of group.buckets) {
+    const lines = bucket.titles.reduce((sum, t) => sum + estimateBulletLines(t), 0);
+    const bulletsH = lines * OVERVIEW_DETAIL_BULLET_LINE_H * scale;
+    const bulletsYOffset = OVERVIEW_DETAIL_BOX_BULLETS_Y_OFFSET * scale;
+    const boxH = bulletsYOffset + bulletsH + OVERVIEW_DETAIL_BOX_BOTTOM_PAD * scale;
+
+    pSlide.addShape("roundRect" as never, {
+      x: emuToIn(colX), y: emuToIn(y), w: emuToIn(OVERVIEW_DETAIL_COL_W), h: emuToIn(boxH),
+      fill: { color: "F2F5F7" }, line: { type: "none" }, rectRadius: OVERVIEW_DETAIL_BOX_RADIUS_IN,
+    } as never);
+    pSlide.addText(bucket.label, {
+      x: emuToIn(colX + OVERVIEW_DETAIL_BOX_INSET), y: emuToIn(y + OVERVIEW_DETAIL_BOX_LABEL_Y_OFFSET * scale),
+      w: emuToIn(OVERVIEW_DETAIL_COL_W - 2 * OVERVIEW_DETAIL_BOX_INSET), h: emuToIn(OVERVIEW_DETAIL_BOX_LABEL_H * scale),
+      fontFace: FONT, fontSize: 15 * scale, bold: true, color: "008085", valign: "top",
+    } as never);
+
+    const bulletRuns = bucket.titles.map((t, i) => ({
+      text: "• " + t,
+      options: { breakLine: i < bucket.titles.length - 1 },
+    }));
+    pSlide.addText(bulletRuns as never, {
+      x: emuToIn(colX + OVERVIEW_DETAIL_BOX_INSET), y: emuToIn(y + bulletsYOffset),
+      w: emuToIn(OVERVIEW_DETAIL_COL_W - 2 * OVERVIEW_DETAIL_BOX_INSET), h: emuToIn(bulletsH),
+      fontFace: FONT, fontSize: OVERVIEW_DETAIL_BULLET_FONT_SIZE * scale, color: "2E3033", valign: "top",
+      lineSpacing: OVERVIEW_DETAIL_BULLET_LINE_SPACING * scale,
+    } as never);
+
+    y += boxH + OVERVIEW_DETAIL_BOX_GAP * scale;
+  }
+}
+
+function renderApprovalDetailSlide(pSlide: IPptxGenJSSlide, subtitle: string, groups: OverviewGroupDetail[]) {
+  const today = new Date().toLocaleDateString("it-IT", { day: "2-digit", month: "long", year: "numeric" });
+  pSlide.addText(today, {
+    x: emuToIn(16089511), y: emuToIn(535781), w: emuToIn(1789688), h: emuToIn(300038),
+    fontFace: FONT, fontSize: 18, bold: true, color: "8E8E8E", align: "left",
+  } as never);
+  pSlide.addText(subtitle, {
+    x: emuToIn(571500), y: emuToIn(OVERVIEW_DETAIL_SUBTITLE_Y), w: emuToIn(18859500), h: emuToIn(OVERVIEW_DETAIL_SUBTITLE_H),
+    fontFace: FONT, fontSize: 16.5, color: "585858", valign: "top",
+  } as never);
+
+  groups.forEach((group, i) => {
+    renderApprovalDetailColumn(pSlide, 571500 + OVERVIEW_CARD_X_OFFSETS[i], group);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Slide 8 — dettaglio progetti in esecuzione (per Status Pj)
+// ---------------------------------------------------------------------------
+// 4 colonne uguali (una per stato, ordine fisso OVERVIEW_EXEC_STATUS_ORDER), ognuna
+// con un'intestazione piena e un elenco verticale di righe (una per progetto) — niente
+// raggruppamento per Dominio qui, a differenza di slide 6/7.
+
+const OVERVIEW_EXEC_COL_X = [571500, 4905375, 9239250, 13573125];
+const OVERVIEW_EXEC_COL_W = 4143375;
+const OVERVIEW_EXEC_HEADER_Y = 2543175;
+const OVERVIEW_EXEC_HEADER_H = 395288;
+const OVERVIEW_EXEC_HEADER_LABEL_INSET_X = 119743;
+const OVERVIEW_EXEC_HEADER_LABEL_Y_OFFSET = 84365;
+const OVERVIEW_EXEC_HEADER_RADIUS_IN = emuToIn(38103);
+const OVERVIEW_EXEC_FIRST_ROW_Y = 3033713;
+const OVERVIEW_EXEC_ROW_GAP = 76200;
+const OVERVIEW_EXEC_ROW_TEXT_INSET = 133350;
+const OVERVIEW_EXEC_ROW_TEXT_Y_OFFSET = 95250;
+const OVERVIEW_EXEC_ROW_RADIUS_IN = emuToIn(66675);
+// Stima empirica: 1 riga -> 381000 EMU, 2 righe -> 571500 EMU (12pt Arial, ~4.38in di colonna).
+const OVERVIEW_EXEC_ROW_BASE_H = 381000;
+const OVERVIEW_EXEC_ROW_EXTRA_LINE_H = 190500;
+const OVERVIEW_EXEC_CHARS_PER_LINE = 49;
+const OVERVIEW_EXEC_ROW_FONT_SIZE = 12;
+// Sotto quest'altezza il testo diventerebbe illeggibile: meglio un overflow visibile
+// (segnale che serve rivedere il layout) che testo indecifrabile.
+const OVERVIEW_EXEC_MIN_SCALE = 0.6;
+const OVERVIEW_EXEC_BUDGET_BOTTOM = 9600000; // margine di sicurezza sopra al numero di pagina
+
+function estimateExecRowHeight(title: string): number {
+  const lines = Math.max(1, Math.ceil(title.length / OVERVIEW_EXEC_CHARS_PER_LINE));
+  return OVERVIEW_EXEC_ROW_BASE_H + Math.max(0, lines - 1) * OVERVIEW_EXEC_ROW_EXTRA_LINE_H;
+}
+
+// Una colonna puo' avere un numero di progetti imprevedibile (a differenza del
+// template originale, il cui esempio statico si fermava a 10): se il contenuto a
+// dimensione normale eccede lo spazio disponibile, l'intera colonna viene rimpicciolita
+// (font + altezza riga + spaziatura) in proporzione, cosi' da restare sempre dentro la
+// slide invece di sconfinare oltre il numero di pagina.
+function computeExecColumnScale(titles: string[]): number {
+  if (titles.length === 0) return 1;
+  const naturalHeight = titles.reduce((sum, t) => sum + estimateExecRowHeight(t), 0) + (titles.length - 1) * OVERVIEW_EXEC_ROW_GAP;
+  const budget = OVERVIEW_EXEC_BUDGET_BOTTOM - OVERVIEW_EXEC_FIRST_ROW_Y;
+  if (naturalHeight <= budget) return 1;
+  return Math.max(OVERVIEW_EXEC_MIN_SCALE, budget / naturalHeight);
+}
+
+function renderExecutionColumn(pSlide: IPptxGenJSSlide, colX: number, bucket: OverviewBucket) {
+  pSlide.addShape("roundRect" as never, {
+    x: emuToIn(colX), y: emuToIn(OVERVIEW_EXEC_HEADER_Y), w: emuToIn(OVERVIEW_EXEC_COL_W), h: emuToIn(OVERVIEW_EXEC_HEADER_H),
+    fill: { color: "005F63" }, line: { type: "none" }, rectRadius: OVERVIEW_EXEC_HEADER_RADIUS_IN,
+  } as never);
+  pSlide.addText(bucket.label, {
+    x: emuToIn(colX + OVERVIEW_EXEC_HEADER_LABEL_INSET_X), y: emuToIn(OVERVIEW_EXEC_HEADER_Y + OVERVIEW_EXEC_HEADER_LABEL_Y_OFFSET),
+    w: emuToIn(OVERVIEW_EXEC_COL_W - 2 * OVERVIEW_EXEC_HEADER_LABEL_INSET_X - 400000), h: emuToIn(253773),
+    fontFace: FONT, fontSize: 14.25, bold: true, color: "FFFFFF", valign: "top",
+  } as never);
+  pSlide.addText(String(bucket.titles.length), {
+    x: emuToIn(colX), y: emuToIn(OVERVIEW_EXEC_HEADER_Y + OVERVIEW_EXEC_HEADER_LABEL_Y_OFFSET),
+    w: emuToIn(OVERVIEW_EXEC_COL_W - OVERVIEW_EXEC_HEADER_LABEL_INSET_X), h: emuToIn(253773),
+    fontFace: FONT, fontSize: 14.25, bold: true, color: "FFFFFF", align: "right", valign: "top",
+  } as never);
+
+  const scale = computeExecColumnScale(bucket.titles);
+  let y = OVERVIEW_EXEC_FIRST_ROW_Y;
+  for (const title of bucket.titles) {
+    const rowH = estimateExecRowHeight(title) * scale;
+    const textYOffset = OVERVIEW_EXEC_ROW_TEXT_Y_OFFSET * scale;
+    pSlide.addShape("roundRect" as never, {
+      x: emuToIn(colX), y: emuToIn(y), w: emuToIn(OVERVIEW_EXEC_COL_W), h: emuToIn(rowH),
+      fill: { color: "F2F5F7" }, line: { type: "none" }, rectRadius: OVERVIEW_EXEC_ROW_RADIUS_IN,
+    } as never);
+    pSlide.addText(title, {
+      x: emuToIn(colX + OVERVIEW_EXEC_ROW_TEXT_INSET), y: emuToIn(y + textYOffset),
+      w: emuToIn(OVERVIEW_EXEC_COL_W - 2 * OVERVIEW_EXEC_ROW_TEXT_INSET), h: emuToIn(rowH - 2 * textYOffset),
+      fontFace: FONT, fontSize: OVERVIEW_EXEC_ROW_FONT_SIZE * scale, color: "2E3033", valign: "top",
+    } as never);
+    y += rowH + OVERVIEW_EXEC_ROW_GAP * scale;
+  }
+}
+
+function renderExecutionDetailSlide(pSlide: IPptxGenJSSlide, subtitle: string, buckets: OverviewBucket[]) {
+  const today = new Date().toLocaleDateString("it-IT", { day: "2-digit", month: "long", year: "numeric" });
+  pSlide.addText(today, {
+    x: emuToIn(16089511), y: emuToIn(535781), w: emuToIn(1789688), h: emuToIn(300038),
+    fontFace: FONT, fontSize: 18, bold: true, color: "8E8E8E", align: "left",
+  } as never);
+  pSlide.addText(subtitle, {
+    x: emuToIn(571500), y: emuToIn(OVERVIEW_DETAIL_SUBTITLE_Y), w: emuToIn(18859500), h: emuToIn(OVERVIEW_DETAIL_SUBTITLE_H),
+    fontFace: FONT, fontSize: 16.5, color: "585858", valign: "top",
+  } as never);
+
+  buckets.forEach((bucket, i) => {
+    renderExecutionColumn(pSlide, OVERVIEW_EXEC_COL_X[i] ?? OVERVIEW_EXEC_COL_X[OVERVIEW_EXEC_COL_X.length - 1], bucket);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -586,18 +837,27 @@ export async function generateReportPptx(): Promise<Buffer> {
 
   const pres = automizer.loadRoot(TEMPLATE_FILE).load(TEMPLATE_FILE, "src");
 
-  const [ragRosso, ragGiallo, timelineRows, overviewCards] = await Promise.all([
+  const [ragRosso, ragGiallo, timelineRows, overviewData] = await Promise.all([
     getRagRows("Rosso"),
     getRagRows("Giallo"),
     getTimelineRows(),
-    getOverviewCards(),
+    getOverviewData(),
   ]);
+
+  const overviewCards = {
+    progetti: toApprovalCard(overviewData.progettiGroups, "PROGETTI"),
+    strategici: toApprovalCard(overviewData.strategiciGroups, "PROGETTI STRATEGICI"),
+    esecuzione: toExecutionCard(overviewData.esecuzioneBuckets),
+  };
 
   // "Shape 28"/"Shape 47" sono gli sfondi statici (bordo) delle card 2/3: cadono
   // nel range solo per ordine di dichiarazione nell'XML, vanno esclusi dalla rimozione.
   const overviewShapeNames = (await getDynamicShapeNames(pres, 5, "Text 5", "Text 64")).filter(
     (name) => name !== "Shape 28" && name !== "Shape 47"
   );
+  const progettiDetailShapeNames = await getDynamicShapeNames(pres, 6, "Text 3", "Text 37");
+  const strategiciDetailShapeNames = await getDynamicShapeNames(pres, 7, "Text 3", "Text 25");
+  const esecuzioneDetailShapeNames = await getDynamicShapeNames(pres, 8, "Text 3", "Text 72");
   const rossoShapeNames = await getDynamicShapeNames(pres, 3, "Shape 12", "Text 65");
   const gialloShapeNames = await getDynamicShapeNames(pres, 4, "Shape 12", "Text 50");
   const timelineShapeNames = await getDynamicShapeNames(pres, 10, "Shape 21", "Shape 71");
@@ -624,6 +884,36 @@ export async function generateReportPptx(): Promise<Buffer> {
         slide.removeElement("Text 1");
         overviewShapeNames.forEach((name) => slide.removeElement(name));
         slide.generate((pSlide) => renderOverviewSlide(pSlide, overviewCards));
+      });
+      continue;
+    }
+    if (slideNumber === 6) {
+      pres.addSlide("src", 6, (slide: ISlide) => {
+        slide.removeElement("Text 1");
+        progettiDetailShapeNames.forEach((name) => slide.removeElement(name));
+        slide.generate((pSlide) =>
+          renderApprovalDetailSlide(pSlide, `${overviewCards.progetti.total} progetti per stato di approvazione`, overviewData.progettiGroups)
+        );
+      });
+      continue;
+    }
+    if (slideNumber === 7) {
+      pres.addSlide("src", 7, (slide: ISlide) => {
+        slide.removeElement("Text 1");
+        strategiciDetailShapeNames.forEach((name) => slide.removeElement(name));
+        slide.generate((pSlide) =>
+          renderApprovalDetailSlide(pSlide, `${overviewCards.strategici.total} iniziative strategiche in corso`, overviewData.strategiciGroups)
+        );
+      });
+      continue;
+    }
+    if (slideNumber === 8) {
+      pres.addSlide("src", 8, (slide: ISlide) => {
+        slide.removeElement("Text 1");
+        esecuzioneDetailShapeNames.forEach((name) => slide.removeElement(name));
+        slide.generate((pSlide) =>
+          renderExecutionDetailSlide(pSlide, `${overviewCards.esecuzione.total} progetti attivi lungo il ciclo di delivery`, overviewData.esecuzioneBuckets)
+        );
       });
       continue;
     }
