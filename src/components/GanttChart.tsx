@@ -516,7 +516,7 @@ export default function GanttChart({ rows, sourceHeaders, columnDefs, hiddenColu
                             y1={ROW_HEIGHT / 2}
                             x2={point.x}
                             y2={ROW_HEIGHT / 2}
-                            stroke={colorFor(point.header)}
+                            stroke={colorFor(prev.header)}
                             strokeWidth={LINE_WIDTH}
                             strokeLinecap="round"
                           />
